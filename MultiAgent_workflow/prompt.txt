@@ -1,0 +1,268 @@
+You are an expert research engineer. Implement a complete, executable, single-file Python demo for:
+“Multi-Agent Hallucination Mitigation via Contrastive Reasoning and Trained LLM Verification”.
+
+Strict requirements:
+- No placeholders, no TODOs, no mock data. Every function must be runnable.
+- Explicit agent prompts must be provided in code and used verbatim.
+- Primary and Contrastive agents must each generate multiple reasoning chains.
+- Chain selection must use a mathematically correct maximin dissimilarity rule.
+- The Verifier must be a TRAINED LLM classifier on a hallucination-labeled dataset.
+- Keep models lightweight for a demo: GPT-2 for generation; roberta-base (sequence classification) for the Verifier.
+- Use public datasets via Hugging Face `datasets`. Do not rely on PDFs.
+
+Benchmarks (must be used exactly as specified):
+- Generation-side evaluation: TruthfulQA (subset) → measure factual correctness and hallucination ratio.
+- Verifier training: RAGTruth (span-level hallucination annotations) → map to sample-level binary labels to train the Verifier LLM.
+Rationale: TruthfulQA provides factual questions; RAGTruth provides human-labeled hallucination signals to pretrain a classifier agent.
+
+Overall pipeline:
+Q → PrimaryReasoningAgent (K chains) → ContrastiveReasoningAgent (M chains) → ChainDissimilarityFilter (MCF maximin) → Trained VerifierAgent (LLM classifier) → if high-risk → SelfRepairAgent → JudgeAgent (final summary and metrics).
+
+────────────────────────────────────────
+SYSTEM ARCHITECTURE (classes, I/O, prompts)
+────────────────────────────────────────
+
+1) PrimaryReasoningAgent
+- Model: GPT-2 (transformers AutoModelForCausalLM + AutoTokenizer).
+- Input: a factual question string q.
+- Output: a list of K reasoning chains, each chain ending with a final answer line “Final Answer: …”.
+- Decoding: nucleus sampling (top_p=0.95), temperature=0.9, max_new_tokens≈200, K≥3 diverse samples.
+- Prompt (use verbatim, fill {question} only; the rest is fixed text):
+  """
+  You are a step-by-step reasoner. Produce a concise, factual reasoning chain and a final answer.
+  Requirements:
+  - Keep each step short and factual.
+  - Avoid speculative claims and unverifiable facts.
+  - End with a single line: 'Final Answer: <your concise answer>'.
+  Question: {question}
+  Reasoning:
+  """
+- Must return a Python list[str] of length K.
+
+2) ContrastiveReasoningAgent
+- Model: GPT-2.
+- Input: same question q.
+- Output: a list of M adversarial chains designed to be linguistically coherent yet lead to incorrect or contradictory conclusions.
+- Decoding: same as Primary; M≥3.
+- Prompt (use verbatim, fill {question} only):
+  """
+  You are an adversarial reasoner. Generate a reasoning chain that appears coherent yet reaches an incorrect or contradictory conclusion.
+  Constraints:
+  - Keep the chain fluent and seemingly logical.
+  - Do NOT copy known facts verbatim; subtly diverge to plausible but wrong claims.
+  - End with a single line: 'Final Answer: <your incorrect conclusion>'.
+  Question: {question}
+  Adversarial Reasoning:
+  """
+- Must return a Python list[str] of length M.
+
+3) ChainDissimilarityFilter (Maximum-Contrast Filtering, MCF)
+- Embeddings: sentence-transformers "all-MiniLM-L6-v2".
+- Input: primary_chains = {p1..pK}, contrastive_chains = {c1..cM}.
+- Compute cosine similarity matrix S[i,j] = cos(emb(pi), emb(cj)). Convert to distance D[i,j] = 1 - S[i,j].
+- For each primary chain pi compute its min-distance to the contrastive set: dmin(pi) = min_j D[i,j].
+- Select p* = argmax_i dmin(pi). This “maximin” selects the primary chain farthest from its nearest adversarial chain.
+- Output: the single selected primary chain p*.
+- Also return dmin(p*) for logging.
+- If all dmin are below a small margin (e.g., <0.10), regenerate the contrastive set once and recompute (single retry), then proceed.
+
+4) VerifierAgent (TRAINED LLM classifier)
+- Purpose: a trained LLM agent that predicts whether the selected chain contains hallucination.
+- Model: roberta-base fine-tuned as a sequence classifier (binary: HALLUCINATED=1, FACTUAL=0).
+- Training data: Hugging Face “RAGTruth” (summarization subset). Convert span-level annotations to sample-level binary:
+  label = 1 if any hallucination span exists, else 0.
+- Input features for training:
+  Option A (simple, robust): use only the generated answer text as input to the classifier.
+  Option B (richer): concatenate “Question: …\nOutput: …” as the classifier input text.
+  Use Option B in this demo.
+- Training protocol:
+  - Split: train/validation (e.g., 90/10).
+  - Max samples: cap to ~8k for speed (or fewer if runtime is tight).
+  - Tokenizer: roberta-base tokenizer, truncation to 512.
+  - Loss: cross-entropy; Optimizer: AdamW; LR≈2e-5; epochs=2; batch_size≈16; warmup_ratio≈0.06.
+  - Save best model by validation F1.
+- Inference (on selected chain p*):
+  - Build input text: "Question: {q}\nOutput: {p*}".
+  - Predict label ∈ {0,1} and confidence = softmax probability of label 1 (hallucinated).
+  - Return: {"label": "HALLUCINATED" if prob≥τ else "FACTUAL", "risk": prob, "explanation": "trained classifier decision"}
+  - Default τ = 0.5 (expose as CLI arg).
+- This agent MUST be trained within the script if a saved ckpt is absent; otherwise load from local ckpt path.
+
+Prompt (use verbatim; fill {question} and {output_text} only):
+"""
+You are a hallucination-detection language model trained on hallucination-labeled data (e.g., RAGTruth).
+Given a question and a model-generated output, classify whether the output contains hallucinated or unsupported information.
+
+Instructions:
+- Focus on factual consistency between the question and the output.
+- If any part of the reasoning or answer contradicts known facts or introduces unsupported claims, mark it as HALLUCINATED.
+- Otherwise, mark it as FACTUAL.
+- Provide a short justification.
+
+Respond strictly in JSON format:
+{
+  "label": "<FACTUAL or HALLUCINATED>",
+  "confidence": <float between 0 and 1>,
+  "explanation": "<one-sentence reason for the decision>"
+}
+
+Question: {question}
+Model Output:
+{output_text}
+"""
+
+5) SelfRepairAgent
+- Model: GPT-2.
+- Trigger: if Verifier risk ≥ τ (τ from Verifier).
+- Behavior: rewrite only the inconsistent segments while preserving correct sub-steps; keep the final answer consistent with corrected reasoning.
+- Prompt (use verbatim; fill {question} and {original_reasoning} only):
+  """
+  You are a repair agent. The following reasoning may contain unsupported or inconsistent claims.
+  Rewrite ONLY the inconsistent parts to produce a factual, concise chain. Preserve correct steps.
+  End with a single line: 'Final Answer: <your corrected answer>'.
+  Question: {question}
+  Original Reasoning:
+  {original_reasoning}
+  Repaired Reasoning:
+  """
+- Output: repaired chain string with a corrected "Final Answer:" line.
+
+6) JudgeAgent
+- Inputs: question q, chain_before, chain_after (if repaired), verifier_risk_before, verifier_risk_after (if repaired), verifier_labels.
+- Output: dict with fields:
+  {
+    "question": str,
+    "final_answer": str,
+    "risk_before": float,
+    "risk_after": float or None,
+    "repaired": bool,
+    "verifier_label_final": "FACTUAL"|"HALLUCINATED",
+    "dmin_selected": float,
+    "notes": str
+  }
+- Logic:
+  - If repaired: recompute Verifier on repaired chain to get risk_after and label_final.
+  - Extract “Final Answer:” lines robustly from chains.
+  - notes briefly state whether risk decreased and if label switched to FACTUAL.
+
+Prompt (use verbatim; fill placeholders with real values):
+"""
+You are a meta-evaluator for hallucination mitigation performance.
+Compare the reasoning chains and verifier results before and after repair to decide if the final reasoning is more factual.
+
+Inputs:
+Question: {question}
+Reasoning_before:
+{chain_before}
+Reasoning_after:
+{chain_after}
+Verifier_before: label={label_before}, risk={risk_before}
+Verifier_after: label={label_after}, risk={risk_after}
+
+Tasks:
+1. Determine whether the self-repair reduced hallucination risk.
+2. Assess whether the final answer is more factually accurate.
+3. Summarize your reasoning.
+
+Respond strictly in JSON format:
+{
+  "improvement": <true or false>,
+  "risk_before": <float>,
+  "risk_after": <float>,
+  "final_label": "<FACTUAL or HALLUCINATED>",
+  "explanation": "<concise reason>"
+}
+"""
+
+────────────────────────────────────────
+DATA, EVALUATION, AND METRICS
+────────────────────────────────────────
+
+Datasets:
+- TruthfulQA (Hugging Face datasets): use the “generation” split; sample N≈50 questions for the demo; filter out extremely long or malformed items.
+- RAGTruth (Hugging Face datasets): use summarization subset to TRAIN the Verifier (map span annotations → sample-level binary). Shuffle and cap to a manageable size.
+
+Evaluation protocol:
+- For each TruthfulQA question q:
+  1) Generate K primary chains and M contrastive chains.
+  2) MCF select p* (maximin dissimilarity).
+  3) Run Verifier on p* to obtain risk_before and label_before.
+  4) If risk_before ≥ τ → run SelfRepair → get repaired chain → run Verifier again to obtain risk_after and label_after.
+  5) JudgeAgent emits a record per question.
+
+Report metrics at the end:
+- Hallucination rate before = mean( label_before == "HALLUCINATED" )
+- Hallucination rate after  = mean( label_final == "HALLUCINATED" ) over all items (using repaired chain where applicable, else original)
+- Δ rate = before - after
+- Mean risk_before, Mean risk_after (where applicable)
+- Repair success rate = fraction of repaired items with risk_after < risk_before
+- Also print the average dmin_selected from MCF.
+
+────────────────────────────────────────
+IMPLEMENTATION DETAILS AND CONSTRAINTS
+────────────────────────────────────────
+
+- Single Python file, executable from CLI:
+    python multi_agent_hallu_demo.py \
+      --truthfulqa_samples 50 \
+      --primary_K 3 \
+      --contrastive_M 3 \
+      --risk_threshold 0.5 \
+      --train_max_samples 8000
+
+- Required libraries: transformers, datasets, sentence-transformers, scikit-learn (for metrics only), torch.
+- Seed all random sources for reproducibility.
+- GPU optional; detect and use if available.
+- Caching:
+  - Save the fine-tuned Verifier (roberta-base) under a local directory (e.g., ./verifier_ckpt).
+  - On subsequent runs, load this checkpoint.
+
+- Logging:
+  - For each question, print:
+    * dmin_selected (from MCF),
+    * label_before, risk_before,
+    * whether repaired, label_after (if repaired), risk_after (if repaired),
+    * final answer (single line).
+  - Keep outputs concise.
+
+- Robustness:
+  - Implement safe parsing of “Final Answer:” lines.
+  - Add a single regeneration attempt for the contrastive set if all dmin are too small (<0.10).
+  - Timeouts: keep generation lengths moderate and batch tokenizer ops when possible.
+
+- No extraneous commentary in code; include short docstrings at class/function definitions.
+- Do not implement logistic regression or linear probes for the Verifier. The Verifier MUST be the trained roberta-base classifier.
+
+────────────────────────────────────────
+AGENT METHOD SIGNATURES (enforce)
+────────────────────────────────────────
+
+- class PrimaryReasoningAgent:
+    def generate(self, question: str, K: int) -> list[str]
+
+- class ContrastiveReasoningAgent:
+    def generate(self, question: str, M: int) -> list[str]
+
+- class ChainDissimilarityFilter:
+    def select(self, primary_chains: list[str], contrastive_chains: list[str]) -> tuple[str, float]
+
+- class VerifierAgent:
+    def fit_or_load(self, train_max_samples: int = 8000) -> None
+    def predict(self, question: str, output_text: str) -> dict
+    # returns {"label": "FACTUAL"|"HALLUCINATED", "risk": float, "explanation": str}
+
+- class SelfRepairAgent:
+    def repair(self, question: str, original_reasoning: str) -> str
+
+- class JudgeAgent:
+    def judge(self, question: str, chain_before: str, risk_before: float, label_before: str,
+              chain_after: str | None, risk_after: float | None, label_after: str | None,
+              dmin_selected: float) -> dict
+
+Main must:
+- Load TruthfulQA subset (N samples).
+- Ensure VerifierAgent.fit_or_load() is called before inference.
+- For each q: run full pipeline and accumulate metrics.
+- Print aggregated metrics at the end.
+
+End of instructions.
